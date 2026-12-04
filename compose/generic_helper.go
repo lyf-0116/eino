@@ -51,6 +51,7 @@ func newGenericHelper[I, O any]() *genericHelper {
 		outputZeroValue:         zeroValueFromGeneric[O],
 		inputEmptyStream:        emptyStreamFromGeneric[I],
 		outputEmptyStream:       emptyStreamFromGeneric[O],
+		outputStreamFromValue:   fallbackStreamFromValue[O],
 	}
 }
 
@@ -66,6 +67,28 @@ type genericHelper struct {
 
 	inputZeroValue, outputZeroValue     func() any
 	inputEmptyStream, outputEmptyStream func() streamReader
+
+	// outputStreamFromValue materializes a node output value (or a
+	// *schema.StreamReader[O]) as a streamReader whose chunk type is O. It is
+	// used to adapt declared fallback values in streaming runs.
+	outputStreamFromValue func(value any) streamReader
+}
+
+// fallbackStreamFromValue wraps a fallback substitute into a stream of the
+// node output type O. A ready streamReader is returned as-is; a
+// *schema.StreamReader[O] is packed; a plain O value becomes a one-chunk
+// stream; anything else degrades to the typed empty stream.
+func fallbackStreamFromValue[O any](value any) streamReader {
+	if stream, ok := value.(streamReader); ok {
+		return stream
+	}
+	if reader, ok := value.(*schema.StreamReader[O]); ok {
+		return packStreamReader(reader)
+	}
+	if out, ok := value.(O); ok {
+		return packStreamReader(schema.StreamReaderFromArray[O]([]O{out}))
+	}
+	return emptyStreamFromGeneric[O]()
 }
 
 func (g *genericHelper) forMapInput() *genericHelper {
@@ -76,6 +99,7 @@ func (g *genericHelper) forMapInput() *genericHelper {
 		outputStreamConvertPair:     g.outputStreamConvertPair,
 		outputZeroValue:             g.outputZeroValue,
 		outputEmptyStream:           g.outputEmptyStream,
+		outputStreamFromValue:       g.outputStreamFromValue,
 
 		inputStreamFilter: defaultStreamMapFilter[map[string]any],
 		inputConverter: handlerPair{
@@ -100,6 +124,7 @@ func (g *genericHelper) forMapOutput() *genericHelper {
 		inputStreamConvertPair:     g.inputStreamConvertPair,
 		inputZeroValue:             g.inputZeroValue,
 		inputEmptyStream:           g.inputEmptyStream,
+		outputStreamFromValue:      g.outputStreamFromValue,
 
 		outputStreamFilter: defaultStreamMapFilter[map[string]any],
 		outputConverter: handlerPair{
@@ -130,6 +155,7 @@ func (g *genericHelper) forPredecessorPassthrough() *genericHelper {
 		outputZeroValue:             g.inputZeroValue,
 		inputEmptyStream:            g.inputEmptyStream,
 		outputEmptyStream:           g.inputEmptyStream,
+		outputStreamFromValue:       g.outputStreamFromValue,
 	}
 }
 
@@ -147,6 +173,7 @@ func (g *genericHelper) forSuccessorPassthrough() *genericHelper {
 		outputZeroValue:             g.outputZeroValue,
 		inputEmptyStream:            g.outputEmptyStream,
 		outputEmptyStream:           g.outputEmptyStream,
+		outputStreamFromValue:       g.outputStreamFromValue,
 	}
 }
 

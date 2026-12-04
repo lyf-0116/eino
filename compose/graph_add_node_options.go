@@ -44,6 +44,10 @@ type nodeOptions struct {
 	outputKey string
 
 	graphCompileOption []GraphCompileOption // when this node is itself an AnyGraph, this option will be used to compile the node as a nested graph
+
+	// fallback declares node-level degradation behavior used when the node
+	// fails with a matching error. It is set via WithNodeFallback.
+	fallback *NodeFallback
 }
 
 // WithNodeName sets the name of the node.

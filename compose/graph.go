@@ -743,6 +743,7 @@ func (g *graph) compile(ctx context.Context, opt *graphCompileOptions) (*composa
 
 			preProcessor:  node.nodeInfo.preProcessor,
 			postProcessor: node.nodeInfo.postProcessor,
+			fallback:      node.nodeInfo.fallback,
 		}
 
 		branches := g.branches[name]

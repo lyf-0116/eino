@@ -116,6 +116,12 @@ type checkpoint struct {
 
 	InterruptID2Addr  map[string]Address
 	InterruptID2State map[string]core.InterruptState
+
+	// DegradedNodes records node keys that were served by a declared node
+	// fallback during the run that produced this checkpoint, keyed by node
+	// key. On resume these nodes are not executed again: their substitute
+	// outputs were already dispatched into the checkpoint channels/inputs.
+	DegradedNodes map[string]*NodeDegradation
 }
 
 type stateModifierKey struct{}

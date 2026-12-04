@@ -36,6 +36,10 @@ type chanCall struct {
 	controls []string // branch must control
 
 	preProcessor, postProcessor *composableRunnable
+
+	// fallback is the node-level degradation declaration attached to this
+	// node, consulted when the settled task fails with a matching error.
+	fallback *NodeFallback
 }
 
 type chanBuilder func(dependencies []string, indirectDependencies []string, zeroValue func() any, emptyStream func() streamReader) channel
@@ -132,6 +136,12 @@ func (r *runner) run(ctx context.Context, isStream bool, input any, opts ...Opti
 	tm := r.initTaskManager(runWrapper, getGraphCancel(ctx), opts...)
 	maxSteps := r.options.maxRunSteps
 
+	// degradedRegistry tracks nodes served by a declared fallback for this
+	// run. It is exposed through the context for downstream observability
+	// and persisted into checkpoints so resume never re-runs those nodes.
+	degradedRegistry := newFallbackRegistry()
+	ctx = withFallbackRegistry(ctx, degradedRegistry)
+
 	maxSteps, err = r.resolveMaxSteps(maxSteps, opts)
 	if err != nil {
 		return nil, err
@@ -163,6 +173,7 @@ func (r *runner) run(ctx context.Context, isStream bool, input any, opts ...Opti
 		if err = r.validateCheckpointIntegrity(cp); err != nil {
 			return nil, newGraphRunError(fmt.Errorf("invalid checkpoint: %w", err))
 		}
+		degradedRegistry.restore(cp.DegradedNodes)
 		ctx, err = r.restoreCheckPointState(ctx, *path, getStateModifier(ctx), cp, isStream, cm)
 		if err != nil {
 			return nil, err
@@ -171,7 +182,7 @@ func (r *runner) run(ctx context.Context, isStream bool, input any, opts ...Opti
 		ctx, input = onGraphStart(ctx, input, isStream)
 		haveOnStart = true
 
-		nextTasks, err = r.restoreTasks(ctx, cp.Inputs, cp.SkipPreHandler, cp.RerunNodes, isStream, optMap)
+		nextTasks, err = r.restoreTasks(ctx, cp.Inputs, cp.SkipPreHandler, cp.RerunNodes, cp.DegradedNodes, isStream, optMap)
 		if err != nil {
 			return nil, newGraphRunError(fmt.Errorf("restore tasks fail: %w", err))
 		}
@@ -187,6 +198,7 @@ func (r *runner) run(ctx context.Context, isStream bool, input any, opts ...Opti
 			if err = r.validateCheckpointIntegrity(cp); err != nil {
 				return nil, newGraphRunError(fmt.Errorf("invalid checkpoint: %w", err))
 			}
+			degradedRegistry.restore(cp.DegradedNodes)
 			ctx = setStateModifier(ctx, stateModifier)
 			ctx = setCheckPointToCtx(ctx, cp)
 
@@ -198,7 +210,7 @@ func (r *runner) run(ctx context.Context, isStream bool, input any, opts ...Opti
 			ctx, input = onGraphStart(ctx, input, isStream)
 			haveOnStart = true
 
-			nextTasks, err = r.restoreTasks(ctx, cp.Inputs, cp.SkipPreHandler, cp.RerunNodes, isStream, optMap)
+			nextTasks, err = r.restoreTasks(ctx, cp.Inputs, cp.SkipPreHandler, cp.RerunNodes, cp.DegradedNodes, isStream, optMap)
 			if err != nil {
 				return nil, newGraphRunError(fmt.Errorf("restore tasks fail: %w", err))
 			}
@@ -240,6 +252,7 @@ func (r *runner) run(ctx context.Context, isStream bool, input any, opts ...Opti
 				isSubGraph,
 				writeToCheckPointID,
 				subGraphCheckpointPublisher,
+				degradedRegistry,
 			)
 		}
 	}
@@ -276,7 +289,7 @@ func (r *runner) run(ctx context.Context, isStream bool, input any, opts ...Opti
 		tempInfo := newInterruptTempInfo()
 		tempInfo.collectCanceledInfo(canceled, canceledTasks, completedTasks)
 
-		err = r.resolveInterruptCompletedTasks(tempInfo, completedTasks)
+		err = r.resolveInterruptCompletedTasks(isStream, tempInfo, completedTasks, degradedRegistry)
 		if err != nil {
 			return nil, err // err has been wrapped
 		}
@@ -290,7 +303,7 @@ func (r *runner) run(ctx context.Context, isStream bool, input any, opts ...Opti
 				tempInfo.interruptRerunNodes = append(tempInfo.interruptRerunNodes, ct.nodeKey)
 			}
 
-			err = r.resolveInterruptCompletedTasks(tempInfo, newCompletedTasks)
+			err = r.resolveInterruptCompletedTasks(isStream, tempInfo, newCompletedTasks, degradedRegistry)
 			if err != nil {
 				return nil, err // err has been wrapped
 			}
@@ -308,6 +321,7 @@ func (r *runner) run(ctx context.Context, isStream bool, input any, opts ...Opti
 				cm,
 				isStream,
 				subGraphCheckpointPublisher,
+				degradedRegistry,
 			)
 		}
 
@@ -335,7 +349,7 @@ func (r *runner) run(ctx context.Context, isStream bool, input any, opts ...Opti
 				tempInfo.interruptRerunNodes = append(tempInfo.interruptRerunNodes, ct.nodeKey)
 			}
 
-			err = r.resolveInterruptCompletedTasks(tempInfo, newCompletedTasks)
+			err = r.resolveInterruptCompletedTasks(isStream, tempInfo, newCompletedTasks, degradedRegistry)
 			if err != nil {
 				return nil, err // err has been wrapped
 			}
@@ -350,6 +364,7 @@ func (r *runner) run(ctx context.Context, isStream bool, input any, opts ...Opti
 					cm,
 					isStream,
 					subGraphCheckpointPublisher,
+					degradedRegistry,
 				)
 			}
 
@@ -375,6 +390,7 @@ func (r *runner) run(ctx context.Context, isStream bool, input any, opts ...Opti
 				isSubGraph,
 				writeToCheckPointID,
 				subGraphCheckpointPublisher,
+				degradedRegistry,
 			)
 		}
 	}
@@ -489,7 +505,40 @@ func (ti *interruptTempInfo) collectCanceledInfo(canceled bool, canceledTasks, c
 	}
 }
 
-func (r *runner) resolveInterruptCompletedTasks(tempInfo *interruptTempInfo, completedTasks []*task) (err error) {
+// applyNodeFallback settles a failed task against the node's declared
+// degradation policy. When the error matches the declaration, the task is
+// rewritten into a successful one carrying the declared substitute output
+// (adapted to the run mode and node output shape); the caller then dispatches
+// it through the normal writeTo path. The degraded node key is recorded in
+// the per-run registry. It returns false when no declaration matches or the
+// substitute cannot be produced, in which case the original error must be
+// wrapped as a whole-graph error.
+func (r *runner) applyNodeFallback(isStream bool, completedTask *task, registry *fallbackRegistry) bool {
+	fallback := completedTask.call.fallback
+	if fallback == nil || !fallback.matches(completedTask.err) {
+		return false
+	}
+
+	cause := completedTask.err
+	outputKey := ""
+	if completedTask.call.action != nil && completedTask.call.action.nodeInfo != nil {
+		outputKey = completedTask.call.action.nodeInfo.outputKey
+	}
+
+	substitute, err := fallback.resolve(completedTask.ctx, cause, isStream, completedTask.call.action, outputKey)
+	if err != nil {
+		// The fallback itself failed to produce a substitute; keep the
+		// original node error as the authoritative failure.
+		return false
+	}
+
+	completedTask.output = substitute
+	completedTask.err = nil
+	registry.mark(completedTask.nodeKey, cause)
+	return true
+}
+
+func (r *runner) resolveInterruptCompletedTasks(isStream bool, tempInfo *interruptTempInfo, completedTasks []*task, registry *fallbackRegistry) (err error) {
 	for _, completedTask := range completedTasks {
 		if completedTask.err != nil {
 			if info := isSubGraphInterrupt(completedTask.err); info != nil {
@@ -513,7 +562,13 @@ func (r *runner) resolveInterruptCompletedTasks(tempInfo *interruptTempInfo, com
 				continue
 			}
 
-			return wrapGraphNodeError(completedTask.nodeKey, completedTask.err)
+			if r.applyNodeFallback(isStream, completedTask, registry) {
+				// Degraded: the task now carries the declared substitute and
+				// is settled like a successful task below, so it is dispatched
+				// through writeTo in resolveCompletedTasks.
+			} else {
+				return wrapGraphNodeError(completedTask.nodeKey, completedTask.err)
+			}
 		}
 
 		for _, key := range r.interruptAfterNodes {
@@ -567,11 +622,13 @@ func (r *runner) handleInterrupt(
 	isSubGraph bool,
 	checkPointID *string,
 	publishSubGraphCheckpoint func(*subGraphInterruptError),
+	registry *fallbackRegistry,
 ) error {
 	cp := &checkpoint{
 		Channels:       channels,
 		Inputs:         make(map[string]any),
 		SkipPreHandler: map[string]bool{},
+		DegradedNodes:  registry.snapshot(),
 	}
 	if r.runCtx != nil {
 		// current graph has enable state
@@ -668,6 +725,7 @@ func (r *runner) handleInterruptWithSubGraphAndRerunNodes(
 	cm *channelManager,
 	isStream bool,
 	publishSubGraphCheckpoint func(*subGraphInterruptError),
+	registry *fallbackRegistry,
 ) error {
 	var rerunTasks, subgraphTasks, otherTasks []*task
 	skipPreHandler := map[string]bool{}
@@ -718,6 +776,7 @@ func (r *runner) handleInterruptWithSubGraphAndRerunNodes(
 		Inputs:         make(map[string]any),
 		SkipPreHandler: skipPreHandler,
 		SubGraphs:      make(map[string]*checkpoint),
+		DegradedNodes:  registry.snapshot(),
 	}
 	if r.runCtx != nil {
 		// current graph has enable state
@@ -867,11 +926,18 @@ func (r *runner) restoreTasks(
 	inputs map[string]any,
 	skipPreHandler map[string]bool,
 	rerunNodes []string,
+	degradedNodes map[string]*NodeDegradation,
 	isStream bool,
 	optMap map[string][]any) ([]*task, error) {
 	ret := make([]*task, 0, len(inputs))
 	syntheticInputs := make(map[string]struct{})
 	for _, key := range rerunNodes {
+		if _, degraded := degradedNodes[key]; degraded {
+			// The node already completed via its declared fallback in the
+			// previous run; its substitute output is persisted in the
+			// checkpoint channels/inputs. Never invoke it again.
+			continue
+		}
 		if _, hasInput := inputs[key]; hasInput {
 			continue
 		}
@@ -888,6 +954,9 @@ func (r *runner) restoreTasks(
 		syntheticInputs[key] = struct{}{}
 	}
 	for key, input := range inputs {
+		if _, degraded := degradedNodes[key]; degraded {
+			continue
+		}
 		call, ok := r.chanSubscribeTo[key]
 		if !ok {
 			return nil, fmt.Errorf("channel[%s] from checkpoint is not registered", key)
