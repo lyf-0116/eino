@@ -177,6 +177,7 @@ func TestHostMultiAgent(t *testing.T) {
 			{
 				ToAgentName: specialist1.Name,
 				Argument:    `{"reason": "specialist 1 is the best"}`,
+				Index:       0,
 			},
 		}, mockCallback.infos)
 
@@ -194,6 +195,7 @@ func TestHostMultiAgent(t *testing.T) {
 			{
 				ToAgentName: specialist2.Name,
 				Argument:    `{"reason": "specialist 2 is even better"}`,
+				Index:       0,
 			},
 		}, mockCallback.infos)
 	})
@@ -325,6 +327,7 @@ func TestHostMultiAgent(t *testing.T) {
 			{
 				ToAgentName: specialist1.Name,
 				Argument:    `{"reason": "specialist 1 is the best"}`,
+				Index:       0,
 			},
 		}, mockCallback.infos)
 
@@ -366,6 +369,7 @@ func TestHostMultiAgent(t *testing.T) {
 			{
 				ToAgentName: specialist2.Name,
 				Argument:    `{"reason": "specialist 2 is even better"}`,
+				Index:       0,
 			},
 		}, mockCallback.infos)
 	})
@@ -423,6 +427,7 @@ func TestHostMultiAgent(t *testing.T) {
 			{
 				ToAgentName: specialist1.Name,
 				Argument:    `{"reason": "specialist 1 is the best"}`,
+				Index:       0,
 			},
 		}, mockCallback.infos)
 	})
@@ -572,10 +577,300 @@ func TestHostMultiAgent(t *testing.T) {
 			{
 				ToAgentName: specialist1.Name,
 				Argument:    `{"reason": "specialist 1 is good"}`,
+				Index:       0,
 			},
 			{
 				ToAgentName: specialist2.Name,
 				Argument:    `{"reason": "specialist 2 is also good"}`,
+				Index:       1,
+			},
+		}, mockCallback.infos)
+	})
+
+	t.Run("multiple intents answers follow host tool call order", func(t *testing.T) {
+		var (
+			specialist1Inputs [][]*schema.Message
+			specialist2Inputs [][]*schema.Message
+			inputMu           sync.Mutex
+		)
+
+		orderedSpecialist1 := &Specialist{
+			Invokable: func(ctx context.Context, input []*schema.Message, opts ...agent.AgentOption) (*schema.Message, error) {
+				inputMu.Lock()
+				specialist1Inputs = append(specialist1Inputs, input)
+				inputMu.Unlock()
+				return &schema.Message{
+					Role:    schema.Assistant,
+					Content: "first answer",
+				}, nil
+			},
+			AgentMeta: AgentMeta{
+				Name:        "ordered specialist 1",
+				IntendedUse: "answer the first sub-question",
+			},
+		}
+
+		orderedSpecialist2 := &Specialist{
+			Invokable: func(ctx context.Context, input []*schema.Message, opts ...agent.AgentOption) (*schema.Message, error) {
+				inputMu.Lock()
+				specialist2Inputs = append(specialist2Inputs, input)
+				inputMu.Unlock()
+				return &schema.Message{
+					Role:    schema.Assistant,
+					Content: "second answer",
+				}, nil
+			},
+			AgentMeta: AgentMeta{
+				Name:        "ordered specialist 2",
+				IntendedUse: "answer the second sub-question",
+			},
+		}
+
+		orderedHostMA, err := NewMultiAgent(ctx, &MultiAgentConfig{
+			Host: Host{
+				ToolCallingModel: mockHostLLM,
+			},
+			Specialists: []*Specialist{
+				orderedSpecialist1,
+				orderedSpecialist2,
+			},
+		})
+		assert.NoError(t, err)
+
+		handOffMsg := &schema.Message{
+			Role: schema.Assistant,
+			ToolCalls: []schema.ToolCall{
+				{
+					Index: generic.PtrOf(0),
+					Function: schema.FunctionCall{
+						Name:      orderedSpecialist2.Name,
+						Arguments: `{"reason": "reason for the second sub-question"}`,
+					},
+				},
+				{
+					Index: generic.PtrOf(1),
+					Function: schema.FunctionCall{
+						Name:      orderedSpecialist1.Name,
+						Arguments: `{"reason": "reason for the first sub-question"}`,
+					},
+				},
+			},
+		}
+
+		mockHostLLM.EXPECT().Generate(gomock.Any(), gomock.Any()).Return(handOffMsg, nil).Times(1)
+
+		mockCallback := newMockAgentCallback(2)
+		out, err := orderedHostMA.Generate(ctx, nil, WithAgentCallbacks(mockCallback))
+		assert.NoError(t, err)
+
+		// answers are realigned by host tool call order even though specialist 2 is picked first
+		assert.Equal(t, "second answer\nfirst answer\n", out.Content)
+
+		// each specialist receives its own reason instead of answering the whole question again
+		inputMu.Lock()
+		assert.Len(t, specialist1Inputs, 1)
+		assert.Len(t, specialist2Inputs, 1)
+		assert.Equal(t, "reason for the first sub-question", specialist1Inputs[0][0].Content)
+		assert.Equal(t, schema.User, specialist1Inputs[0][0].Role)
+		assert.Equal(t, "reason for the second sub-question", specialist2Inputs[0][0].Content)
+		assert.Equal(t, schema.User, specialist2Inputs[0][0].Role)
+		inputMu.Unlock()
+
+		mockCallback.wg.Wait()
+		assert.Equal(t, []*HandOffInfo{
+			{
+				ToAgentName: orderedSpecialist2.Name,
+				Argument:    `{"reason": "reason for the second sub-question"}`,
+				Index:       0,
+			},
+			{
+				ToAgentName: orderedSpecialist1.Name,
+				Argument:    `{"reason": "reason for the first sub-question"}`,
+				Index:       1,
+			},
+		}, mockCallback.infos)
+	})
+
+	t.Run("same specialist handed off twice runs twice", func(t *testing.T) {
+		var (
+			reasons   []string
+			reasonMu  sync.Mutex
+			callCount int
+		)
+
+		repeatedSpecialist := &Specialist{
+			Invokable: func(ctx context.Context, input []*schema.Message, opts ...agent.AgentOption) (*schema.Message, error) {
+				reasonMu.Lock()
+				callCount++
+				reasons = append(reasons, input[0].Content)
+				reasonMu.Unlock()
+				return &schema.Message{
+					Role:    schema.Assistant,
+					Content: "answer for " + input[0].Content,
+				}, nil
+			},
+			AgentMeta: AgentMeta{
+				Name:        "repeated specialist",
+				IntendedUse: "handles every sub-question of the same kind",
+			},
+		}
+
+		repeatedHostMA, err := NewMultiAgent(ctx, &MultiAgentConfig{
+			Host: Host{
+				ToolCallingModel: mockHostLLM,
+			},
+			Specialists: []*Specialist{
+				repeatedSpecialist,
+			},
+		})
+		assert.NoError(t, err)
+
+		handOffMsg := &schema.Message{
+			Role: schema.Assistant,
+			ToolCalls: []schema.ToolCall{
+				{
+					Index: generic.PtrOf(0),
+					Function: schema.FunctionCall{
+						Name:      repeatedSpecialist.Name,
+						Arguments: `{"reason": "first reason"}`,
+					},
+				},
+				{
+					Index: generic.PtrOf(1),
+					Function: schema.FunctionCall{
+						Name:      repeatedSpecialist.Name,
+						Arguments: `{"reason": "second reason"}`,
+					},
+				},
+			},
+		}
+
+		mockHostLLM.EXPECT().Generate(gomock.Any(), gomock.Any()).Return(handOffMsg, nil).Times(1)
+
+		mockCallback := newMockAgentCallback(2)
+		out, err := repeatedHostMA.Generate(ctx, nil, WithAgentCallbacks(mockCallback))
+		assert.NoError(t, err)
+
+		reasonMu.Lock()
+		assert.Equal(t, 2, callCount)
+		assert.Equal(t, []string{"first reason", "second reason"}, reasons)
+		reasonMu.Unlock()
+
+		// two tool calls are multiple intents even with the same specialist name, and neither answer is dropped
+		assert.Equal(t, "answer for first reason\nanswer for second reason\n", out.Content)
+
+		mockCallback.wg.Wait()
+		assert.Equal(t, []*HandOffInfo{
+			{
+				ToAgentName: repeatedSpecialist.Name,
+				Argument:    `{"reason": "first reason"}`,
+				Index:       0,
+			},
+			{
+				ToAgentName: repeatedSpecialist.Name,
+				Argument:    `{"reason": "second reason"}`,
+				Index:       1,
+			},
+		}, mockCallback.infos)
+	})
+
+	t.Run("same specialist handed off twice in stream runs twice", func(t *testing.T) {
+		var (
+			reasons   []string
+			reasonMu  sync.Mutex
+			callCount int
+		)
+
+		streamRepeatedSpecialist := &Specialist{
+			Streamable: func(ctx context.Context, input []*schema.Message, opts ...agent.AgentOption) (*schema.StreamReader[*schema.Message], error) {
+				reasonMu.Lock()
+				callCount++
+				reasons = append(reasons, input[0].Content)
+				reason := input[0].Content
+				reasonMu.Unlock()
+
+				return schema.StreamReaderFromArray([]*schema.Message{
+					{
+						Role:    schema.Assistant,
+						Content: "answer for " + reason,
+					},
+				}), nil
+			},
+			AgentMeta: AgentMeta{
+				Name:        "stream repeated specialist",
+				IntendedUse: "handles every sub-question of the same kind",
+			},
+		}
+
+		streamRepeatedHostMA, err := NewMultiAgent(ctx, &MultiAgentConfig{
+			Host: Host{
+				ToolCallingModel: mockHostLLM,
+			},
+			Specialists: []*Specialist{
+				streamRepeatedSpecialist,
+			},
+		})
+		assert.NoError(t, err)
+
+		handOffMsg := &schema.Message{
+			Role: schema.Assistant,
+			ToolCalls: []schema.ToolCall{
+				{
+					Index: generic.PtrOf(0),
+					Function: schema.FunctionCall{
+						Name:      streamRepeatedSpecialist.Name,
+						Arguments: `{"reason": "first stream reason"}`,
+					},
+				},
+				{
+					Index: generic.PtrOf(1),
+					Function: schema.FunctionCall{
+						Name:      streamRepeatedSpecialist.Name,
+						Arguments: `{"reason": "second stream reason"}`,
+					},
+				},
+			},
+		}
+
+		mockHostLLM.EXPECT().Stream(gomock.Any(), gomock.Any()).
+			Return(schema.StreamReaderFromArray([]*schema.Message{handOffMsg}), nil).Times(1)
+
+		mockCallback := newMockAgentCallback(2)
+		outStream, err := streamRepeatedHostMA.Stream(ctx, nil, WithAgentCallbacks(mockCallback))
+		assert.NoError(t, err)
+
+		var msgs []*schema.Message
+		for {
+			msg, recvErr := outStream.Recv()
+			if recvErr == io.EOF {
+				break
+			}
+			assert.NoError(t, recvErr)
+			msgs = append(msgs, msg)
+		}
+		outStream.Close()
+
+		concatMsg, err := schema.ConcatMessages(msgs)
+		assert.NoError(t, err)
+
+		reasonMu.Lock()
+		assert.Equal(t, 2, callCount)
+		assert.Equal(t, []string{"first stream reason", "second stream reason"}, reasons)
+		reasonMu.Unlock()
+
+		assert.Equal(t, "answer for first stream reason\nanswer for second stream reason\n", concatMsg.Content)
+
+		mockCallback.wg.Wait()
+		assert.Equal(t, []*HandOffInfo{
+			{
+				ToAgentName: streamRepeatedSpecialist.Name,
+				Argument:    `{"reason": "first stream reason"}`,
+				Index:       0,
+			},
+			{
+				ToAgentName: streamRepeatedSpecialist.Name,
+				Argument:    `{"reason": "second stream reason"}`,
+				Index:       1,
 			},
 		}, mockCallback.infos)
 	})
@@ -667,6 +962,87 @@ func TestHostMultiAgent(t *testing.T) {
 		}
 	},
 	)
+
+	t.Run("summarizer receives answers in host tool call order", func(t *testing.T) {
+		orderSpecialist1 := &Specialist{
+			Invokable: func(ctx context.Context, input []*schema.Message, opts ...agent.AgentOption) (*schema.Message, error) {
+				return &schema.Message{
+					Role:    schema.Assistant,
+					Content: "answer one",
+				}, nil
+			},
+			AgentMeta: AgentMeta{
+				Name:        "order specialist 1",
+				IntendedUse: "answer the first sub-question",
+			},
+		}
+
+		orderSpecialist2 := &Specialist{
+			Invokable: func(ctx context.Context, input []*schema.Message, opts ...agent.AgentOption) (*schema.Message, error) {
+				return &schema.Message{
+					Role:    schema.Assistant,
+					Content: "answer two",
+				}, nil
+			},
+			AgentMeta: AgentMeta{
+				Name:        "order specialist 2",
+				IntendedUse: "answer the second sub-question",
+			},
+		}
+
+		mockSumChatModel := model.NewMockChatModel(ctrl)
+		orderHostMA, err := NewMultiAgent(ctx, &MultiAgentConfig{
+			Host: Host{
+				ToolCallingModel: mockHostLLM,
+			},
+			Specialists: []*Specialist{
+				orderSpecialist1,
+				orderSpecialist2,
+			},
+			Summarizer: &Summarizer{
+				ChatModel: mockSumChatModel,
+			},
+		})
+		assert.NoError(t, err)
+
+		// host picks specialist 2 before specialist 1, but the summarizer must see answers in this exact order
+		handOffMsg := &schema.Message{
+			Role: schema.Assistant,
+			ToolCalls: []schema.ToolCall{
+				{
+					Index: generic.PtrOf(0),
+					Function: schema.FunctionCall{
+						Name:      orderSpecialist2.Name,
+						Arguments: `{"reason": "second sub-question"}`,
+					},
+				},
+				{
+					Index: generic.PtrOf(1),
+					Function: schema.FunctionCall{
+						Name:      orderSpecialist1.Name,
+						Arguments: `{"reason": "first sub-question"}`,
+					},
+				},
+			},
+		}
+
+		mockHostLLM.EXPECT().Generate(gomock.Any(), gomock.Any()).Return(handOffMsg, nil).Times(1)
+		mockSumChatModel.EXPECT().Generate(gomock.Any(), gomock.Cond(func(x any) bool {
+			input := x.([]*schema.Message)
+			// system prompt, original user message, then two specialist answers in host tool call order
+			return assert.Len(t, input, 3) &&
+				assert.Equal(t, defaultSummarizerPrompt, input[0].Content) &&
+				assert.Equal(t, "answer two", input[1].Content) &&
+				assert.Equal(t, "answer one", input[2].Content)
+		})).Return(&schema.Message{
+			Role:    schema.Assistant,
+			Content: "ordered summary",
+		}, nil).Times(1)
+
+		out, err := orderHostMA.Generate(ctx, nil)
+		assert.NoError(t, err)
+		assert.Equal(t, "ordered summary", out.Content)
+	})
 }
 
 type mockAgentCallback struct {

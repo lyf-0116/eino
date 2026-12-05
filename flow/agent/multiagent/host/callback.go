@@ -36,6 +36,9 @@ type MultiAgentCallback interface {
 type HandOffInfo struct {
 	ToAgentName string
 	Argument    string
+	// Index is the position of the corresponding tool call in the host output, starting from 0.
+	// It distinguishes repeated hand-offs to the same specialist.
+	Index int
 }
 
 // ConvertCallbackHandlers converts []host.MultiAgentCallback to callbacks.Handler.
@@ -47,10 +50,11 @@ func ConvertCallbackHandlers(handlers ...MultiAgentCallback) callbacks.Handler {
 		}
 
 		for _, cb := range handlers {
-			for _, toolCall := range msg.ToolCalls {
+			for index, toolCall := range msg.ToolCalls {
 				ctx = cb.OnHandOff(ctx, &HandOffInfo{
 					ToAgentName: toolCall.Function.Name,
 					Argument:    toolCall.Function.Arguments,
+					Index:       index,
 				})
 			}
 		}
@@ -70,10 +74,11 @@ func ConvertCallbackHandlers(handlers ...MultiAgentCallback) callbacks.Handler {
 			}
 
 			for _, cb := range handlers {
-				for _, tc := range msg.ToolCalls {
+				for index, tc := range msg.ToolCalls {
 					_ = cb.OnHandOff(ctx, &HandOffInfo{
 						ToAgentName: tc.Function.Name,
 						Argument:    tc.Function.Arguments,
+						Index:       index,
 					})
 				}
 			}

@@ -18,7 +18,11 @@ package host
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"io"
+	"strconv"
+	"strings"
 
 	"github.com/cloudwego/eino/components/model"
 	"github.com/cloudwego/eino/compose"
@@ -34,11 +38,52 @@ const (
 	multiIntentSummarizeNodeKey        = "multi_intents_summarize"
 	defaultSummarizerPrompt            = "summarize the answers from the specialists into a single answer."
 	map2ListConverterNodeKey           = "map_to_list"
+
+	specialistOutputKeySeparator = "#"
 )
 
 type state struct {
 	msgs              []*schema.Message
 	isMultipleIntents bool
+	// specialistTasks keeps every tool call issued by the host, in the host output order.
+	// The key is the specialist node key, so a specialist selected more than once runs once per call.
+	specialistTasks map[string][]*specialistTask
+	// toolCallOrder keeps the output keys (specialist name + call index) in host tool call order,
+	// so multi-intent answers can be realigned with their sub-questions when summarizing.
+	toolCallOrder []string
+}
+
+// specialistTask is a single hand-off from the host to a specialist.
+type specialistTask struct {
+	index  int
+	reason string
+}
+
+// specialistArguments is the JSON arguments of a host tool call.
+type specialistArguments struct {
+	Reason string `json:"reason"`
+}
+
+// specialistOutputKey builds a unique output key for a single tool call,
+// so repeated calls to the same specialist do not overwrite each other.
+func specialistOutputKey(specialistName string, index int) string {
+	return specialistName + specialistOutputKeySeparator + strconv.Itoa(index)
+}
+
+// parseSpecialistReason extracts the "reason" argument from a host tool call.
+// A missing or malformed reason is not fatal: the specialist simply gets an empty reason.
+func parseSpecialistReason(arguments string) string {
+	trimmed := strings.TrimSpace(arguments)
+	if trimmed == "" {
+		return ""
+	}
+
+	var args specialistArguments
+	if err := json.Unmarshal([]byte(trimmed), &args); err != nil {
+		return ""
+	}
+
+	return args.Reason
 }
 
 // NewMultiAgent creates a new host multi-agent system.
@@ -152,36 +197,208 @@ func NewMultiAgent(ctx context.Context, config *MultiAgentConfig) (*MultiAgent, 
 }
 
 func addSpecialistAgent(specialist *Specialist, g *compose.Graph[[]*schema.Message, *schema.Message]) error {
+	buildSpecialistInput := func(st *state, task *specialistTask) []*schema.Message {
+		reason := task.reason
+		if reason == "" {
+			return st.msgs
+		}
+
+		return append([]*schema.Message{{
+			Role:    schema.User,
+			Content: reason,
+		}}, st.msgs...)
+	}
+
 	if specialist.Invokable != nil || specialist.Streamable != nil {
-		lambda, err := compose.AnyLambda(specialist.Invokable, specialist.Streamable, nil, nil, compose.WithLambdaType("Specialist"))
+		invokable := func(ctx context.Context, _ []*schema.Message, opts ...agent.AgentOption) (map[string]any, error) {
+			output := map[string]any{}
+
+			err := compose.ProcessState(ctx, func(_ context.Context, st *state) error {
+				for _, task := range st.specialistTasks[specialist.Name] {
+					msg, err := specialist.Invokable(ctx, buildSpecialistInput(st, task), opts...)
+					if err != nil {
+						return err
+					}
+					output[specialistOutputKey(specialist.Name, task.index)] = msg
+				}
+				return nil
+			})
+			if err != nil {
+				return nil, err
+			}
+
+			return output, nil
+		}
+
+		streamable := func(ctx context.Context, _ []*schema.Message, opts ...agent.AgentOption) (*schema.StreamReader[map[string]any], error) {
+			return streamIndexedSpecialistResults(ctx, specialist.Name,
+				buildSpecialistInput,
+				func(ctx context.Context, input []*schema.Message) (*schema.StreamReader[*schema.Message], error) {
+					return specialist.Streamable(ctx, input, opts...)
+				}), nil
+		}
+
+		lambda, err := compose.AnyLambda(invokable, streamable, nil, nil, compose.WithLambdaType("Specialist"))
 		if err != nil {
 			return err
 		}
-		preHandler := func(_ context.Context, input []*schema.Message, state *state) ([]*schema.Message, error) {
-			return state.msgs, nil // replace the tool call message with input msgs stored in state
-		}
-		if err := g.AddLambdaNode(specialist.Name, lambda, compose.WithStatePreHandler(preHandler),
-			compose.WithNodeName(specialist.Name), compose.WithOutputKey(specialist.Name)); err != nil {
+
+		if err := g.AddLambdaNode(specialist.Name, lambda,
+			compose.WithNodeName(specialist.Name)); err != nil {
 			return err
 		}
 	} else if specialist.ChatModel != nil {
-		preHandler := func(_ context.Context, input []*schema.Message, state *state) ([]*schema.Message, error) {
-			if len(specialist.SystemPrompt) > 0 {
-				return append([]*schema.Message{{
-					Role:    schema.System,
-					Content: specialist.SystemPrompt,
-				}}, state.msgs...), nil
-			}
+		lambda, err := compose.AnyLambda(
+			func(ctx context.Context, _ []*schema.Message, _ ...agent.AgentOption) (map[string]any, error) {
+				output := map[string]any{}
 
-			return state.msgs, nil // replace the tool call message with input msgs stored in state
+				err := compose.ProcessState(ctx, func(_ context.Context, st *state) error {
+					for _, task := range st.specialistTasks[specialist.Name] {
+						msg, err := specialist.ChatModel.Generate(ctx, withSystemPrompt(specialist.SystemPrompt, buildSpecialistInput(st, task)))
+						if err != nil {
+							return err
+						}
+						output[specialistOutputKey(specialist.Name, task.index)] = msg
+					}
+					return nil
+				})
+				if err != nil {
+					return nil, err
+				}
+
+				return output, nil
+			},
+			func(ctx context.Context, _ []*schema.Message, _ ...agent.AgentOption) (*schema.StreamReader[map[string]any], error) {
+				return streamIndexedSpecialistResults(ctx, specialist.Name,
+					func(st *state, task *specialistTask) []*schema.Message {
+						return withSystemPrompt(specialist.SystemPrompt, buildSpecialistInput(st, task))
+					},
+					func(ctx context.Context, input []*schema.Message) (*schema.StreamReader[*schema.Message], error) {
+						return specialist.ChatModel.Stream(ctx, input)
+					}), nil
+			},
+			nil, nil, compose.WithLambdaType("Specialist"))
+		if err != nil {
+			return err
 		}
 
-		if err := g.AddChatModelNode(specialist.Name, specialist.ChatModel, compose.WithStatePreHandler(preHandler), compose.WithNodeName(specialist.Name), compose.WithOutputKey(specialist.Name)); err != nil {
+		if err := g.AddLambdaNode(specialist.Name, lambda, compose.WithNodeName(specialist.Name)); err != nil {
 			return err
 		}
 	}
 
 	return g.AddEdge(specialist.Name, specialistsAnswersCollectorNodeKey)
+}
+
+func withSystemPrompt(systemPrompt string, msgs []*schema.Message) []*schema.Message {
+	if len(systemPrompt) == 0 {
+		return msgs
+	}
+
+	return append([]*schema.Message{{
+		Role:    schema.System,
+		Content: systemPrompt,
+	}}, msgs...)
+}
+
+// indexedStream is the stream produced by one specialist for one tool call.
+type indexedStream struct {
+	key string
+	sr  *schema.StreamReader[*schema.Message]
+	err error
+}
+
+// indexedStreamCall is a resolved specialist invocation: the input messages are
+// already built so the actual call never needs to touch the graph state.
+type indexedStreamCall struct {
+	key   string
+	input []*schema.Message
+}
+
+// streamIndexedSpecialistResults runs streamCall once per tool call assigned to the specialist
+// and merges the outputs into a single stream of keyed map chunks.
+// Each chunk keeps its tool call index in the map key so answers never overwrite each other.
+func streamIndexedSpecialistResults(
+	ctx context.Context,
+	specialistName string,
+	buildInput func(st *state, task *specialistTask) []*schema.Message,
+	streamCall func(ctx context.Context, input []*schema.Message) (*schema.StreamReader[*schema.Message], error),
+) *schema.StreamReader[map[string]any] {
+	var calls []indexedStreamCall
+	_ = compose.ProcessState(ctx, func(_ context.Context, st *state) error {
+		calls = make([]indexedStreamCall, 0, len(st.specialistTasks[specialistName]))
+		for _, task := range st.specialistTasks[specialistName] {
+			calls = append(calls, indexedStreamCall{
+				key:   specialistOutputKey(specialistName, task.index),
+				input: buildInput(st, task),
+			})
+		}
+		return nil
+	})
+
+	resultCh := make(chan indexedStream, 1)
+
+	go func() {
+		defer close(resultCh)
+
+		for _, call := range calls {
+			sr, err := streamCall(ctx, call.input)
+			select {
+			case resultCh <- indexedStream{
+				key: call.key,
+				sr:  sr,
+				err: err,
+			}:
+			case <-ctx.Done():
+				if sr != nil {
+					sr.Close()
+				}
+				return
+			}
+			if err != nil {
+				return
+			}
+		}
+	}()
+
+	sr, sw := schema.Pipe[map[string]any](0)
+	go func() {
+		defer sw.Close()
+
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case result, ok := <-resultCh:
+				if !ok {
+					return
+				}
+
+				if result.err != nil {
+					sw.Send(nil, result.err)
+					return
+				}
+
+				for {
+					chunk, err := result.sr.Recv()
+					if err == io.EOF {
+						break
+					}
+					if err != nil {
+						sw.Send(nil, err)
+						return
+					}
+					if sw.Send(map[string]any{result.key: chunk}, nil) {
+						result.sr.Close()
+						return
+					}
+				}
+				result.sr.Close()
+			}
+		}
+	}()
+
+	return sr
 }
 
 func addHostAgent(model model.BaseChatModel, prompt string, g *compose.Graph[[]*schema.Message, *schema.Message], hostNodeName string) error {
@@ -225,16 +442,36 @@ func addMultiSpecialistsBranch(convertorName string, agentMap map[string]bool, g
 			return nil, fmt.Errorf("host agent output %d messages, but expected 1", len(input))
 		}
 
-		results := map[string]bool{}
-		for _, toolCall := range input[0].ToolCalls {
-			results[toolCall.Function.Name] = true
+		toolCalls := input[0].ToolCalls
+		if len(toolCalls) == 0 {
+			return nil, fmt.Errorf("host agent output no tool calls, but expected at least one")
 		}
 
-		if len(results) > 1 {
-			_ = compose.ProcessState(ctx, func(_ context.Context, state *state) error {
-				state.isMultipleIntents = true
-				return nil
-			})
+		results := make(map[string]bool, len(toolCalls))
+
+		err := compose.ProcessState(ctx, func(_ context.Context, st *state) error {
+			st.specialistTasks = make(map[string][]*specialistTask, len(toolCalls))
+			st.toolCallOrder = make([]string, 0, len(toolCalls))
+			st.isMultipleIntents = len(toolCalls) > 1
+
+			for index, toolCall := range toolCalls {
+				name := toolCall.Function.Name
+				if !agentMap[name] {
+					return fmt.Errorf("host agent returned unknown specialist: %s", name)
+				}
+
+				results[name] = true
+				st.specialistTasks[name] = append(st.specialistTasks[name], &specialistTask{
+					index:  index,
+					reason: parseSpecialistReason(toolCall.Function.Arguments),
+				})
+				st.toolCallOrder = append(st.toolCallOrder, specialistOutputKey(name, index))
+			}
+
+			return nil
+		})
+		if err != nil {
+			return nil, err
 		}
 
 		return results, nil
@@ -285,10 +522,37 @@ func addAfterSpecialistsBranch(g *compose.Graph[[]*schema.Message, *schema.Messa
 
 func addMultiIntentsSummarizeNode(summarizer *Summarizer, g *compose.Graph[[]*schema.Message, *schema.Message]) error {
 	map2list := func(ctx context.Context, input map[string]any) ([]*schema.Message, error) {
-		var output []*schema.Message
-		for k := range input {
-			output = append(output, input[k].(*schema.Message))
+		var (
+			output  []*schema.Message
+			order   []string
+			missing []string
+		)
+
+		err := compose.ProcessState(ctx, func(_ context.Context, st *state) error {
+			order = st.toolCallOrder
+			return nil
+		})
+		if err != nil {
+			return nil, err
 		}
+
+		for _, key := range order {
+			value, ok := input[key]
+			if !ok {
+				missing = append(missing, key)
+				continue
+			}
+			output = append(output, value.(*schema.Message))
+		}
+
+		if len(missing) > 0 {
+			return nil, fmt.Errorf("missing specialist answers for tool calls: %s", strings.Join(missing, ", "))
+		}
+
+		if len(output) != len(input) {
+			return nil, fmt.Errorf("specialist answers count %d does not match tool calls count %d", len(input), len(order))
+		}
+
 		return output, nil
 	}
 
